@@ -137,7 +137,7 @@ for c in $(git rev-list --reverse "$base..fork/main"); do
       GIT_EDITOR=true git cherry-pick --continue
     else
       trap - EXIT
-      echo "Unexpected conflict in $(git log -1 --format='%h %s' "$c"). Resolve, 'git cherry-pick --continue', finish the remaining picks, then: pnpm test && git push --force-with-lease=main:$old_main fork HEAD:main && git tag ${upstream}-bindery && git push fork ${upstream}-bindery"
+      echo "Unexpected conflict in $(git log -1 --format='%h %s' "$c"). Resolve, 'git cherry-pick --continue', finish the remaining picks, then: pnpm test && pnpm lint && git push --force-with-lease=main:$old_main fork HEAD:main && git tag ${upstream}-bindery && git push fork ${upstream}-bindery"
       exit 1
     fi
   fi
@@ -145,6 +145,7 @@ done
 
 pnpm install --frozen-lockfile
 pnpm test
+pnpm lint
 
 git push --force-with-lease="main:$old_main" fork HEAD:main
 git tag "${upstream}-bindery"
