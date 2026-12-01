@@ -54,6 +54,51 @@ fi
 start_branch=$(git rev-parse --abbrev-ref HEAD)
 trap 'git checkout -q "$start_branch" 2>/dev/null || true' EXIT
 
+# Resolve the conflicts upstream changes predictably cause; return 1 on anything else.
+# Runs in a condition context, so set -e is off here: every step needs its own || return 1.
+resolve_known_conflicts() {
+  local files f
+  files=$(git diff --name-only --diff-filter=U)
+  [ -n "$files" ] || return 1
+  for f in $files; do
+    case "$(git status --porcelain -- "$f" | cut -c1-2)" in
+      # A fork commit deletes a file upstream changed (e.g. crowdin.yml). Keep the deletion.
+      UD) git rm -q -- "$f" || return 1 ;;
+      UU)
+        case "$f" in
+          # Upstream appends a widget block at the end of common.json, same spot as "bindery". Keep both.
+          public/locales/en/common.json)
+            python3 - <<'EOF' || return 1
+import re, json
+p = 'public/locales/en/common.json'
+s = re.sub(r'<<<<<<< [^\n]*\n(.*?)=======\n(.*?)>>>>>>> [^\n]*\n',
+           lambda m: m.group(1) + '    },\n' + m.group(2), open(p).read(), flags=re.S)
+json.loads(s)
+open(p, 'w').write(s)
+EOF
+            ;;
+          # Upstream bumps the Docker Hub login step that "Publish to ghcr only" deletes. Keep the deletion.
+          .github/workflows/docker-publish.yml)
+            python3 - "$f" <<'EOF' || return 1
+import re, sys
+p = sys.argv[1]
+def drop(m):
+    if m.group(2).strip() or re.findall(r'^\s*- name: (.*)$', m.group(1), flags=re.M) != ['Login to Docker Hub']:
+        sys.exit(1)
+    return ''
+s = re.sub(r'<<<<<<< [^\n]*\n(.*?)=======\n(.*?)>>>>>>> [^\n]*\n', drop, open(p).read(), flags=re.S)
+open(p, 'w').write(s)
+EOF
+            ;;
+          *) return 1 ;;
+        esac
+        git add -- "$f" || return 1
+        ;;
+      *) return 1 ;;
+    esac
+  done
+}
+
 echo
 echo "== syncing fork dev onto upstream dev"
 old_dev=$(git rev-parse fork/dev)
@@ -63,7 +108,16 @@ if git cherry dev fork/dev | grep -q '^+'; then
   echo "Bring them into local dev first."; exit 1
 fi
 git branch -q --set-upstream-to=fork/dev dev
-git rebase origin/dev
+if ! git rebase origin/dev; then
+  while :; do
+    if ! resolve_known_conflicts; then
+      trap - EXIT
+      echo "Unexpected conflict rebasing dev. Resolve, 'git rebase --continue', then: git push --force-with-lease=dev:$old_dev fork dev && scripts/bindery-sync.sh ${1:-}"
+      exit 1
+    fi
+    GIT_EDITOR=true git rebase --continue && break
+  done
+fi
 git push --force-with-lease="dev:$old_dev" fork dev
 
 [ "$release_needed" = 1 ] || exit 0
@@ -79,17 +133,7 @@ old_main=$(git rev-parse fork/main)
 git checkout -q -B bindery-release "$upstream"
 for c in $(git rev-list --reverse "$base..fork/main"); do
   if ! git cherry-pick "$c"; then
-    # Expected: upstream appends a widget block at the end of common.json, same spot as "bindery". Keep both.
-    if [ "$(git diff --name-only --diff-filter=U)" = "public/locales/en/common.json" ]; then
-      python3 - <<'EOF'
-import re, json
-p = 'public/locales/en/common.json'
-s = re.sub(r'<<<<<<< [^\n]*\n(.*?)=======\n(.*?)>>>>>>> [^\n]*\n',
-           lambda m: m.group(1) + '    },\n' + m.group(2), open(p).read(), flags=re.S)
-json.loads(s)
-open(p, 'w').write(s)
-EOF
-      git add public/locales/en/common.json
+    if resolve_known_conflicts; then
       GIT_EDITOR=true git cherry-pick --continue
     else
       trap - EXIT
